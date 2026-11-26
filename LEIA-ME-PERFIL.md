@@ -1,3 +1,5 @@
+> Documento histórico da v0.4. Para a arquitetura e comandos atuais, consulte [README.md](README.md).
+
 # SmartIX IYP API v0.3 — Perfil integrado de ASN ou nome
 
 Esta atualização substitui **somente `api/app/main.py`** e acrescenta `api/tests/test_perfil.py`. Ela contém todos os endpoints da versão 0.2 mais a consulta integrada. **Não altere `compose.yaml`, `storage/`, `.env` ou os scripts de backup/restauração. Não baixe o IYP novamente.**

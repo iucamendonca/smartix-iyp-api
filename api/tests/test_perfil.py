@@ -26,10 +26,10 @@ def mock_read(query, **params):
         return [{'ixp': 'Test IX', 'pais': 'BR', 'fontes_membro': ['peeringdb'], 'fontes_pais': []}]
     if 'r:SIBLING_OF' in query:
         return [{'asn': 13949, 'fontes': ['caida.as2org']}]
-    if 'p:BGPPrefix' in query:
-        return [{'prefixo': '8.8.8.0/24', 'fonte': 'bgpkit.pfx2asn'}]
     if 'dns:RESOLVES_TO' in query:
         return [{'dominio': 'example.com', 'ranking': 'Tranco', 'posicao': 50, 'prefixos': [], 'ips': []}]
+    if 'p:BGPPrefix' in query:
+        return [{'prefixo': '8.8.8.0/24', 'fonte': 'bgpkit.pfx2asn'}]
     return []
 
 

@@ -1,17 +1,41 @@
 """REST API to query an independently managed local Internet Yellow Pages."""
 import logging
+from time import perf_counter
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Query
 
 from . import db
+from .domains import TOP_DOMAINS
 
 logger = logging.getLogger(__name__)
 app = FastAPI(
     title="SmartIX IYP API",
     description="Consultas somente leitura ao Internet Yellow Pages local (Neo4j).",
-    version="0.4.0",
+    version="0.5.0",
 )
+
+
+class TimingMiddleware:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope['type'] != 'http':
+            return await self.app(scope, receive, send)
+        started = perf_counter()
+
+        async def timed_send(message):
+            if message['type'] == 'http.response.start':
+                message.setdefault('headers', []).append((
+                    b'x-process-time-ms', f'{(perf_counter() - started) * 1000:.2f}'.encode(),
+                ))
+            await send(message)
+
+        await self.app(scope, receive, timed_send)
+
+
+app.add_middleware(TimingMiddleware)
 
 
 def safe_read(statement: str, **parameters) -> list[dict]:
@@ -207,39 +231,28 @@ def siblings_do_as(asn: int, limite: int = Query(default=50, ge=1, le=200)):
             'observacao': 'Siblings refletem a classificação da fonte; não necessariamente prova definitiva de propriedade comum.'}
 
 
+def _top_dominios(*, limite, ranking_max, sufixo, ranking="Tranco top 1M",
+                   asn=None, prefixo=None, pais=None):
+    return safe_read(TOP_DOMAINS, asn=asn, prefixo=prefixo, pais=pais,
+                     limite=limite, ranking_max=ranking_max,
+                     sufixo=sufixo, ranking=ranking)
+
+
 @app.get('/ases/{asn}/top-dominios', tags=['Relações do grafo'])
 def top_dominios_do_as(
     asn: int,
     limite: int = Query(default=10, ge=1, le=50),
-    ranking_max: int = Query(default=10000, ge=1, le=1000000),
+    ranking_max: int = Query(default=1000, ge=1, le=1000000),
     tld: str | None = Query(default=None, description='Sufixo DNS opcional, como br, com.br ou jp; NÃO indica país de hospedagem'),
+    ranking: str = "Tranco top 1M",
 ):
     """Domínios ranqueados que resolveram para IPs em prefixos originados pelo AS."""
     _asn_valido(asn)
     sufixo = _sufixo_dominio(tld)
-    items = safe_read("""
-        MATCH (:AS {asn:$asn})-[orig:ORIGINATE]->(p:Prefix)
-        WHERE orig.reference_name = 'bgpkit.pfx2asn'
-        MATCH (ip:IP)-[:PART_OF]->(p)
-        MATCH (h:HostName)-[dns:RESOLVES_TO]->(ip)
-        WHERE dns.reference_name STARTS WITH 'openintel.'
-        MATCH (h)-[dom:PART_OF]->(d:DomainName)
-        MATCH (d)-[r:RANK]->(ranking:Ranking)
-        WHERE r.rank <= $ranking_max
-          AND ($sufixo IS NULL OR toLower(d.name) ENDS WITH $sufixo)
-          AND d.name = h.name
-          AND dom.reference_name = dns.reference_name
-        RETURN d.name AS dominio, ranking.name AS ranking,
-               min(r.rank) AS posicao,
-               collect(DISTINCT p.prefix)[0..5] AS prefixos,
-               collect(DISTINCT ip.ip)[0..5] AS ips,
-               collect(DISTINCT dns.reference_name) AS fontes_dns,
-               collect(DISTINCT orig.reference_name) AS fontes_origem
-        ORDER BY posicao ASC, dominio ASC
-        LIMIT $limite
-    """, asn=asn, limite=limite, ranking_max=ranking_max, sufixo=sufixo)
+    items = _top_dominios(asn=asn, limite=limite, ranking_max=ranking_max,
+                          sufixo=sufixo, ranking=ranking)
     return {'asn': asn, 'quantidade': len(items), 'ranking_max': ranking_max,
-            'tld': tld, 'dominios': items,
+            'tld': tld, 'ranking': ranking, 'dominios': items,
             'observacao': 'São domínios de rankings que resolveram para IPs em prefixos anunciados pelo AS no snapshot. TLD não é geolocalização; posição depende do ranking.'}
 
 
@@ -247,31 +260,17 @@ def top_dominios_do_as(
 def top_dominios_do_prefixo(
     cidr: str = Query(description='Prefixo BGP exato, ex.: 8.8.8.0/24'),
     limite: int = Query(default=10, ge=1, le=50),
-    ranking_max: int = Query(default=10000, ge=1, le=1000000),
+    ranking_max: int = Query(default=1000, ge=1, le=1000000),
     tld: str | None = Query(default=None, description='Sufixo DNS opcional; não é país geográfico'),
+    ranking: str = "Tranco top 1M",
 ):
     """Domínios de rankings resolvidos para IPs pertencentes ao prefixo BGP exato."""
     prefixo = _prefixo_valido(cidr)
     sufixo = _sufixo_dominio(tld)
-    items = safe_read("""
-        MATCH (p:BGPPrefix {prefix:$prefixo})<-[:PART_OF]-(ip:IP)
-        MATCH (h:HostName)-[dns:RESOLVES_TO]->(ip)
-        WHERE dns.reference_name STARTS WITH 'openintel.'
-        MATCH (h)-[dom:PART_OF]->(d:DomainName)
-        MATCH (d)-[r:RANK]->(ranking:Ranking)
-        WHERE r.rank <= $ranking_max
-          AND ($sufixo IS NULL OR toLower(d.name) ENDS WITH $sufixo)
-          AND d.name = h.name
-          AND dom.reference_name = dns.reference_name
-        RETURN d.name AS dominio, ranking.name AS ranking,
-               min(r.rank) AS posicao,
-               collect(DISTINCT ip.ip)[0..5] AS ips,
-               collect(DISTINCT dns.reference_name) AS fontes_dns
-        ORDER BY posicao ASC, dominio ASC
-        LIMIT $limite
-    """, prefixo=prefixo, limite=limite, ranking_max=ranking_max, sufixo=sufixo)
+    items = _top_dominios(prefixo=prefixo, limite=limite, ranking_max=ranking_max,
+                          sufixo=sufixo, ranking=ranking)
     return {'prefixo': prefixo, 'quantidade': len(items), 'ranking_max': ranking_max,
-            'tld': tld, 'dominios': items,
+            'tld': tld, 'ranking': ranking, 'dominios': items,
             'observacao': 'Relação derivada de DNS, ranking e prefixo BGP. Pode haver múltiplos IPs e múltiplos rankings por domínio.'}
 
 
@@ -302,6 +301,7 @@ def _perfil_as(
     pais_ixp: str | None,
     tld: str | None,
     incluir_dominios: bool,
+    prefixo_dominios: str | None = None,
 ) -> dict:
     """Agrupa os dados de um ASN; falha de uma seção não descarta as demais."""
     _asn_valido(asn)
@@ -311,8 +311,10 @@ def _perfil_as(
     # o endpoint v0.1, que preserva a procedência de cada relação.
     basicos = detalhes_as(asn)
     erros: list[dict] = []
+    tempos = {}
 
     def secao(nome: str, func):
+        inicio = perf_counter()
         try:
             return func()
         except HTTPException as exc:
@@ -323,6 +325,8 @@ def _perfil_as(
                 "motivo": "Consulta indisponível ou excedeu o tempo limite",
             })
             return []
+        finally:
+            tempos[nome] = round((perf_counter() - inicio) * 1000, 2)
 
     ixps = secao("ixps", lambda: ixps_do_as(
         asn=asn, limite=limite_ixps, pais=pais_ixp,
@@ -338,12 +342,10 @@ def _perfil_as(
     """, asn=asn, limite=limite_prefixos))
 
     if incluir_dominios:
-        dominios = secao("top_dominios", lambda: top_dominios_do_as(
-            asn=asn,
-            limite=limite_dominios,
-            ranking_max=ranking_max,
-            tld=tld,
-        )["dominios"])
+        dominios = secao("top_dominios", lambda: _top_dominios(
+            asn=asn, prefixo=prefixo_dominios, limite=limite_dominios,
+            ranking_max=ranking_max, sufixo=_sufixo_dominio(tld),
+        ))
     else:
         dominios = []
 
@@ -368,6 +370,7 @@ def _perfil_as(
         "filtros": {"pais_ixp": pais_ixp, "tld": tld},
         "perfil_parcial": bool(erros),
         "erros_secoes": erros,
+        "tempos_secoes_ms": tempos,
         "observacoes": [
             "Listas têm limites por seção e não representam necessariamente todos os registros do IYP.",
             "País do AS, país de IXP e sufixo de domínio são conceitos diferentes.",
@@ -534,6 +537,7 @@ def consulta_unificada(
             candidato["asn"], limite_ixps, limite_siblings,
             limite_prefixos, limite_dominios, ranking_max,
             pais_ixp, tld, incluir_dominios,
+            prefixo_dominios=valor if chave == "prefixo" else None,
         ))
 
     return {
@@ -548,3 +552,47 @@ def consulta_unificada(
             "Resultados por ASN e por seção são limitados e não demonstram ausência global de dados.",
         ],
     }
+
+
+@app.get("/paises/{codigo}/top-dominios", tags=["Relações do grafo"])
+def top_dominios_do_pais(
+    codigo: str,
+    limite: int = Query(default=10, ge=1, le=50),
+    ranking_max: int = Query(default=1000, ge=1, le=1000000),
+    tld: str | None = None,
+    ranking: str = "Tranco top 1M",
+):
+    """Ranking global filtrado por COUNTRY do AS de origem, sem limitar ASNs antes.
+
+    Não representa popularidade entre usuários do país nem geolocalização do IP.
+    """
+    pais = _codigo_pais(codigo)
+    items = _top_dominios(pais=pais, limite=limite, ranking_max=ranking_max,
+                          sufixo=_sufixo_dominio(tld), ranking=ranking)
+    return {"pais": pais, "criterio_pais": "COUNTRY do AS de origem BGP",
+            "ranking": ranking, "ranking_max": ranking_max,
+            "quantidade": len(items), "dominios": items}
+
+
+@app.get("/ases/{asn}/top-dominios-ixps", tags=["Relações do grafo"])
+def dominios_e_ixps(
+    asn: int,
+    limite: int = Query(default=10, ge=1, le=50),
+    ranking_max: int = Query(default=1000, ge=1, le=1000000),
+    limite_ixps: int = Query(default=50, ge=1, le=200),
+    pais_ixp: str | None = None,
+    tld: str | None = None,
+    ranking: str = "Tranco top 1M",
+):
+    """Liga domínio → origem BGP → AS → membro de IXP; não prova caminho de tráfego."""
+    _asn_valido(asn)
+    pais_ixp = _codigo_pais(pais_ixp)
+    sufixo = _sufixo_dominio(tld)
+    dominios = _top_dominios(asn=asn, limite=limite, ranking_max=ranking_max,
+                             sufixo=sufixo, ranking=ranking)
+    ixps = ixps_do_as(asn=asn, limite=limite_ixps, pais=pais_ixp)["ixps"]
+    return {"asn": asn, "ranking": ranking, "ranking_max": ranking_max,
+            "quantidade": len(dominios), "dominios": dominios, "ixps": ixps,
+            "vinculo": "Cada domínio listado tem origem neste AS; os IXPs são membros deste mesmo AS.",
+            "limite_ixps": limite_ixps,
+            "observacao": "Associação pelo AS, não evidência de peering bilateral ou tráfego do domínio pelo IXP."}

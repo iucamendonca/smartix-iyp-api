@@ -1,0 +1,27 @@
+# Isolated synthetic graph: never mount the research database here.
+services:
+  iyp:
+    image: neo4j:5.26.28
+    environment:
+      NEO4J_AUTH: none
+    ports:
+      - "127.0.0.1:17474:7474"
+    volumes:
+      - fixture:/data
+    healthcheck:
+      test: [CMD-SHELL, "cypher-shell 'RETURN 1;' >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+  api:
+    build: ../api
+    environment:
+      NEO4J_URI: bolt://iyp:7687
+      QUERY_TIMEOUT_SECONDS: "20"
+    ports:
+      - "127.0.0.1:18000:8000"
+    depends_on:
+      iyp:
+        condition: service_healthy
+volumes:
+  fixture:

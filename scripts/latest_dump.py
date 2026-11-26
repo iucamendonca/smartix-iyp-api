@@ -3,6 +3,7 @@
 import argparse
 from html.parser import HTMLParser
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -13,7 +14,7 @@ from urllib.request import Request, urlopen
 
 ARCHIVE = 'https://archive.ihr.live/ihr/iyp/'
 ROOT = Path(__file__).resolve().parents[1]
-DUMPS = ROOT / 'storage' / 'dumps'
+DUMPS = Path(os.getenv('IYP_DUMPS_DIR', str(ROOT / 'storage' / 'dumps')))
 
 
 class Anchors(HTMLParser):
@@ -54,32 +55,53 @@ def latest():
     raise RuntimeError('Nenhum dump .dump encontrado no arquivo oficial')
 
 
-def download(meta):
+def cached_bytes(meta):
+    """Bytes already allocated to this exact URL; used by the restore budget."""
+    target = DUMPS / 'neo4j.dump'
+    marker = DUMPS / 'downloaded.json'
+    current = json.loads(marker.read_text()) if marker.exists() else {}
+    if (current.get('date') == meta['date'] and current.get('url') == meta['url']
+            and target.is_file() and target.stat().st_size == current.get('bytes', -1)):
+        return target.stat().st_size
+    pending = DUMPS / '.pending-url'
+    partial = DUMPS / 'neo4j.dump.part'
+    if pending.exists() and pending.read_text() == meta['url'] and partial.is_file():
+        return partial.stat().st_size
+    return 0
+
+
+def download(meta, *, required_free_bytes=None):
     DUMPS.mkdir(parents=True, exist_ok=True)
     target = DUMPS / 'neo4j.dump'
     marker = DUMPS / 'downloaded.json'
     current = json.loads(marker.read_text()) if marker.exists() else {}
-    if current.get('date') == meta['date'] and target.is_file() and target.stat().st_size > 0:
+    if (current.get('date') == meta['date'] and current.get('url') == meta['url']
+            and target.is_file() and target.stat().st_size == current.get('bytes', -1)):
         print(f"Download já presente: {meta['date']}", file=sys.stderr)
         return
 
     partial = DUMPS / 'neo4j.dump.part'
     pending = DUMPS / '.pending-url'
-    if pending.exists() and pending.read_text() != meta['url']:
+    if not pending.exists() or pending.read_text() != meta['url']:
         partial.unlink(missing_ok=True)
     pending.write_text(meta['url'])
     free = shutil.disk_usage(DUMPS).free
-    if free < 22 * 1024**3:
-        raise RuntimeError('Menos de 22 GiB livres: insuficiente até mesmo para baixar o dump recente (~19 GiB).')
+    required = 22 * 1024**3 if required_free_bytes is None else required_free_bytes
+    if free < required:
+        raise RuntimeError(f'Espaço insuficiente para baixar o dump: requer {required} bytes livres.')
     print(f"Baixando {meta['url']} (arquivo grande; suporta retomada)...", file=sys.stderr)
     subprocess.run([
-        'curl', '--fail', '--location', '--retry', '3',
+        'curl', '--fail', '--location', '--retry', '3', '--connect-timeout', '30',
+        '--speed-limit', '1024', '--speed-time', '120',
         '--continue-at', '-', '--output', str(partial), meta['url']
     ], check=True)
     if partial.stat().st_size < 1024 * 1024:
         raise RuntimeError('Arquivo baixado muito pequeno; não será instalado.')
     partial.replace(target)
-    marker.write_text(json.dumps(meta, indent=2) + '\n')
+    meta = {**meta, 'bytes': target.stat().st_size}
+    temporary_marker = marker.with_suffix('.tmp')
+    temporary_marker.write_text(json.dumps(meta, indent=2) + '\n')
+    temporary_marker.replace(marker)
     pending.unlink(missing_ok=True)
     print('Download concluído.', file=sys.stderr)
 

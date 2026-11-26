@@ -1,40 +1,38 @@
-# Entrega acadêmica — evidências, limitações e próximos testes
+# Critérios de entrega e evidências — 26/11/2026
 
-Data de revisão: 07/11/2026. Versão: SmartIX IYP API 0.4.0 (candidata à entrega).
+A tarefa de Iuca está na página 55 do PDF local. O retorno de Renan aceita ambiguidade de nomes e pede saber quanto tempo os top domains levam. A revisão v0.5 foi executada com Docker e validada na base local.
 
-## Confirmado
+| Requisito | Implementação | Evidência |
+|---|---|---|
+| Dois contêineres API + IYP | Compose com supervisor dentro do IYP | Imagens construídas; serviços executando |
+| Top domains por ASN | Ranking → DNS → IP → BGPPrefix → AS | 3/3 sucessos na base real, mediana 0,612 s após aquecimento |
+| Top domains por prefixo | Mesmo percurso com filtro CIDR exato | 3/3 sucessos; mediana 0,612 s |
+| Top domains por país | COUNTRY do AS; limite aplicado aos domínios | 3/3 sucessos; mediana 0,629 s |
+| Siblings | SIBLING_OF com fontes | AS15169 retornou trinta no endpoint específico |
+| Relação domínios–IXPs | Domínios e IXPs associados ao mesmo ASN | 3/3 sucessos; mediana 0,618 s |
+| Nome retorna múltiplos perfis | Informações reunidas por ASN e indicação de outros resultados | Busca Google retornou AS6432, AS13949 e AS15169, sem erros |
+| Atualizar dentro do IYP | Verificação, staging, journal, healthcheck e rollback | Instalação, atualização e rollback passaram em isolamento; dump oficial de 15/11 ativado na instância real |
+| Tempo dos top domains | Header, tempos de seções e relatório repetível | Primeira seção levou 11,426 s; consultas seguintes ~0,6 s |
 
-- Infraestrutura Docker com serviços `api` e `iyp`, e container de restauração temporário (`profile: setup`).
-- FastAPI `GET /health/ready` respondeu HTTP 200 conectado ao Neo4j no CachyOS.
-- Consultas por ASN, nomes e perfil sem domínios foram observadas funcionando na instância local.
-- No Neo4j, consulta `(:AS {asn:15169})-[:ORIGINATE]->(:BGPPrefix)` encontrou 1461 prefixos distintos da fonte `bgpkit.pfx2asn` (fotografia da consulta de 07/11/2026), além de outras fontes.
-- Consulta `(:Ranking)<-[r:RANK]-(d:DomainName)` com `r.rank<=1000` encontrou `google.com` e `amazonaws.com` em rankings diferentes.
-- 20 testes unitários com mock do driver Neo4j passaram neste ambiente. NÃO são testes de integração com a instância real.
+## Verificação realizada
 
-## Pendente (não declarar como pronto)
+- 46 testes unitários passaram em Python 3.14, incluindo os vinte anteriores.
+- Integração real com Neo4j 5.26.28 e grafo sintético: aprovada.
+- Construção das imagens e inicialização dos serviços: concluídas.
+- Dump oficial de 15/11/2026 ativado, com backup anterior preservado e atualização diária habilitada.
+- Benchmark no novo snapshot: `storage/validacao-dump-2026-11-15.json`, com `aprovado=true`. Os relatórios anteriores foram preservados separadamente.
+- Instalação inicial de dump sintético por HTTP, atualização e rejeição de dump sem DNS com recuperação da base anterior: aprovadas em `storage/atualizacao-integracao.json`.
+- Configuração Compose, compilação Python, sintaxe shell e OpenAPI verificados.
+- O checkout e o GitHub estavam em `66a2d19` antes das alterações. A revisão v0.5 reúne as alterações e validações descritas neste documento.
 
-- **Top domains por ASN**: timeout da consulta `/consulta?asn=15169&incluir_dominios=true&limite_dominios=5&ranking_max=1000`. A API retornou `perfil_parcial=true` e informou a seção que falhou. Os dados de ranking e de prefixos existem, mas isso não prova que o caminho conjunto até o ASN seja percorrível ou eficiente.
-- Medir plano de execução de top domains (`EXPLAIN` antes de `PROFILE`) e considerar começar pelo ranking, restringir fonte DNS e limitar candidatos **com indicação explícita de amostragem**. Nenhuma otimização foi validada ainda.
-- Executar testes de integração da busca por `pais`, `tag` e `prefixo` no dump real; validar se nomes de relação e filtros refletem o IYP de 01/11/2026.
-- Testar restaurar/atualizar dump em servidor isolado e avaliar incompatibilidades possíveis entre imagens Neo4j e neo4j-admin. Não presumir que atualizações automáticas estejam prontas para produção.
-- Validar `docker compose config` e documentação Swagger no host Linux.
+Os tempos detalhados, parâmetros, exemplos e limites estão em [VALIDACAO-2026-11-26.md](VALIDACAO-2026-11-26.md). O resumo do áudio foi fornecido por Iuca na conversa.
 
-## Interpretação correta
+## Limites da validação
 
-Uma resposta HTTP 200 com `perfil_parcial=true` **não é resultado completo**. `top_dominios: []` com erro não comprova ausência de sites. O país ligado ao AS, país do IXP e domínio terminado em `.br` são conceitos distintos. `SIBLING_OF` depende da fonte. Nomes podem ser ambíguos; prefixos e rankings são snapshots, não dados em tempo real.
+O snapshot ativo está identificado em `active.json` como 2026-11-15, com URL do arquivo oficial. A base anterior foi preservada em `data-previous/`; sua data de publicação não foi inferida. Os ensaios isolados de falha/rollback são adicionais à atualização real concluída.
 
-## Verificações antes do push
+Não houve experimento controlado com cache frio nem comparação simultânea com a consulta antiga. Os tempos valem para top 1000 do Tranco e para a configuração local. Não representam um SLA nem garantem o mesmo desempenho em top 1 milhão.
 
-```bash
-# Na raiz do projeto; nunca apagar a base carregada
-python3 -m compileall -q api/app
-cd api && PYTHONPATH=. python3 -m pytest -q && cd ..
-docker compose config --quiet
-docker compose ps
-curl -i http://127.0.0.1:8000/health/ready
-curl -sS 'http://127.0.0.1:8000/consulta?asn=15169&incluir_dominios=false' | python3 -m json.tool
-# Opcional e mais pesado (pode retornar resposta parcial):
-curl -sS --max-time 90 'http://127.0.0.1:8000/consulta?asn=15169&incluir_dominios=true&limite_dominios=3&ranking_max=1000' | python3 -m json.tool
-```
+O país é o vínculo COUNTRY do AS de origem, não popularidade local. A associação a IXP é pelo AS, não uma medida do caminho de tráfego. As resoluções DNS têm escopo de hostname igual ao domínio ranqueado e refletem o snapshot.
 
-Publicar apenas o código, scripts, Dockerfile, Compose e documentação. **Jamais publicar `/storage/`, `.env`, dumps, backups de código ou credenciais**. O `.gitignore` dessa versão protege esses caminhos se forem gerenciados dentro do repositório. Se o banco estiver em volume externo, verifique o caminho separadamente.
+A troca do dump causa indisponibilidade enquanto o Neo4j reinicia. Não apresentar timeout como sucesso nem lista vazia como prova de inexistência. Selecionar para demonstração um prefixo observado nos resultados; não presumir que o prefixo de resolvedores 8.8.8.0/24 hospede websites ranqueados.

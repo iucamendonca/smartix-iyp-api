@@ -9,7 +9,7 @@ services:
       NEO4J_DATABASE: neo4j
       NEO4J_USERNAME: ""
       NEO4J_PASSWORD: ""
-      QUERY_TIMEOUT_SECONDS: "20"
+      QUERY_TIMEOUT_SECONDS: "${QUERY_TIMEOUT_SECONDS:-20}"
     ports:
       - "127.0.0.1:${API_PORT:-8000}:8000"
     depends_on:
@@ -18,35 +18,40 @@ services:
     networks: [backend]
 
   iyp:
-    image: neo4j:5.26.28
+    build:
+      context: .
+      dockerfile: iyp/Dockerfile
+      args:
+        NEO4J_IMAGE: "${NEO4J_IMAGE:-neo4j:5.26.28}"
     restart: unless-stopped
     user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
+    stop_grace_period: 150s
     environment:
       NEO4J_AUTH: none
+      IYP_AUTO_UPDATE: "${IYP_AUTO_UPDATE:-true}"
+      IYP_UPDATE_INTERVAL_SECONDS: "${IYP_UPDATE_INTERVAL_SECONDS:-86400}"
+      NEO4J_server_memory_heap_initial__size: "${NEO4J_HEAP_INITIAL:-512m}"
+      NEO4J_server_memory_heap_max__size: "${NEO4J_HEAP_MAX:-2G}"
+      NEO4J_server_memory_pagecache_size: "${NEO4J_PAGECACHE:-2G}"
     volumes:
-      - ${IYP_DATA_DIR:-./storage/data}:/data
+      # Mount the PARENT, never data itself: swaps must change what Neo4j opens.
+      - ${IYP_STORAGE_DIR:?Execute scripts/iniciar.sh to configure IYP_STORAGE_DIR}:/iyp
+      # Explicit mount target prevents inheriting the v0.4 /data bind, which
+      # Compose can otherwise retain for the upstream image's declared volume.
+      - type: tmpfs
+        target: /data
+        tmpfs:
+          size: 16777216
+          mode: 01777
     ports:
       - "127.0.0.1:7474:7474"
       - "127.0.0.1:7687:7687"
-    networks: [backend]
-
-  # Container temporário: só é executado durante restauração/atualização.
-  # Os únicos serviços permanentes são API e IYP.
-  iyp-loader:
-    image: neo4j/neo4j-admin:2026-community-debian
-    profiles: [setup]
-    user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
-    volumes:
-      - ${IYP_DATA_DIR:-./storage/data}:/data
-      - ./storage/dumps:/dumps:ro
-    entrypoint: ["/bin/bash", "-ec"]
-    command:
-      - |
-        if [ -d /data/databases/neo4j ]; then
-          echo 'Banco já existente; restauração ignorada.'
-        else
-          neo4j-admin database load neo4j --from-path=/dumps --verbose
-        fi
+    healthcheck:
+      test: [CMD-SHELL, "cypher-shell -a bolt://localhost:7687 'RETURN 1;' >/dev/null 2>&1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 15m
     networks: [backend]
 
 networks:

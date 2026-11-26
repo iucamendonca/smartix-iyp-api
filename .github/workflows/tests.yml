@@ -16,3 +16,18 @@ jobs:
         run: python -m compileall -q api/app
       - name: Executar testes
         run: cd api && PYTHONPATH=. python -m pytest -q
+  integration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Validar Compose
+        run: IYP_STORAGE_DIR=./storage docker compose config --quiet
+      - name: Construir IYP com supervisor
+        run: IYP_STORAGE_DIR=./storage docker compose build iyp
+      - name: Testar Cypher e API em base isolada
+        run: bash scripts/testar_integracao.sh
+      - name: Testar download, importação, atualização e rollback reais
+        run: python scripts/testar_atualizacao.py

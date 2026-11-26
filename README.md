@@ -1,148 +1,166 @@
-# SmartIX IYP API — consulta integrada (v0.4)
+# SmartIX IYP API — v0.5
 
-API REST de **leitura** sobre uma instância local do [Internet Yellow Pages (IYP)](https://github.com/InternetHealthReport/internet-yellow-pages). Recebe um critério de pesquisa, encontra ASNs e reúne suas informações em **uma resposta HTTP**, com consultas Cypher parametrizadas e separadas para cada seção.
+Serviço de consulta ao Internet Yellow Pages, com **dois contêineres permanentes: API FastAPI + IYP Neo4j**. O próprio contêiner IYP verifica novos dumps, prepara a base separadamente e faz a troca com rollback. Não precisa do socket Docker dentro de um contêiner nem de timer no host.
 
-> **Status de validação (07/11/2026):** os 20 testes unitários da v0.4 passaram, com driver Neo4j simulado. No CachyOS do autor, o `GET /health/ready` respondeu 200 e a consulta integrada por ASN com `incluir_dominios=false` retornou dados. A consulta com `incluir_dominios=true` respondeu **`perfil_parcial=true`**, com timeout/indisponibilidade na seção `top_dominios`. Diagnósticos diretos no Neo4j confirmaram prefixos de AS15169 e domínios ranqueados, mas **não confirmaram a cadeia DNS → IP → prefixo → AS nem validaram a consulta completa de top domains**. Portanto, esta versão é **candidata para entrega acadêmica com essa limitação declarada**, não uma implementação totalmente validada de top domains.
+**Estado em 26/11/2026:** revisão executada e validada. Os 46 testes unitários passaram; a integração com Neo4j real e os ensaios de instalação/atualização/rollback passaram. O dump oficial de **15/11/2026 foi baixado, restaurado e ativado** na instância local, preservando a base anterior para rollback. A validação nesse novo snapshot terminou com `aprovado=true`, sem perfis parciais. No top 1000 do Tranco, as medianas foram 0,612 s por ASN, 0,612 s por prefixo, 0,629 s por país e 0,618 s na associação com IXPs. O primeiro perfil completo levou 14,227 s. A atualização diária dentro do contêiner está habilitada. Veja [as evidências e os limites](VALIDACAO-2026-11-26.md).
 
-## Arquitetura
+## Requisitos da atividade
 
-```text
-Cliente HTTP (curl/Swagger)
-       | GET /consulta?asn=15169
-       v
-[ API FastAPI / Docker ] -- Bolt/Cypher --> [ IYP Neo4j / Docker ]
-       |
-       +-- identificação/nome, tags, país do AS, organizações
-       +-- IXPs (e país dos IXPs), siblings, prefixos BGP
-       +-- top domains (ranking + DNS + IP + prefixo + origem BGP)
-       |
-       v
- JSON: um perfil por ASN, fontes e erros parciais por seção
-```
+O slide “Tarefas — Iuca”, página 55, pede:
 
-O `compose.yaml` inicia dois serviços permanentes (`api` e `iyp`). Um perfil opcional `setup` permite executar o container **temporário** de restauração `iyp-loader` quando necessário. Em operação normal, ele não permanece em execução.
+- Top domains por AS, prefixo e país.
+- Siblings de um AS.
+- Relação entre top domains e IXPs onde o AS está presente.
 
-## API
+O alinhamento com Renan acrescenta API e IYP separados em Docker e atualização do snapshot quando houver novo dump. Pelo retorno sobre as consultas: medir o tempo real e aceitar nomes associados a vários ASNs, desde que cada ASN venha com suas informações reunidas.
 
-Documentação OpenAPI interativa: **http://127.0.0.1:8000/docs**.
+## Iniciar ou migrar da v0.4
 
-**Consulta integrada** — exatamente um critério principal por requisição:
-
-```bash
-curl -sS 'http://127.0.0.1:8000/consulta?asn=15169&incluir_dominios=false'
-curl -sS 'http://127.0.0.1:8000/consulta?nome=Google&limite_ases=2&incluir_dominios=false'
-curl -sS 'http://127.0.0.1:8000/consulta?prefixo=8.8.8.0%2F24&incluir_dominios=false'
-curl -sS 'http://127.0.0.1:8000/consulta?pais=BR&limite_ases=2&incluir_dominios=false'
-curl -sS 'http://127.0.0.1:8000/consulta?tag=Content&limite_ases=2&incluir_dominios=false'
-```
-
-`asn`, `nome`, `prefixo`, `pais` e `tag` são **seletores alternativos** — não combinar na mesma chamada. `pais_ixp=BR` é filtro dos IXPs de perfis selecionados por outro critério; `tld=br` é filtro de sufixo DNS, **não** de localização nem ranking brasileiro. A busca por tag exige correspondência exata, incluindo capitalização. O prefixo exige CIDR exato. A busca por nome é parcial, pode ser lenta e não ordena por relevância.
-
-**Exemplo de resposta resumida, apenas para ilustrar o formato:**
-
-```json
-{
-  "consulta": {"asn": 15169},
-  "quantidade_ases": 1,
-  "mais_ases_correspondentes": false,
-  "resultados": [{
-    "asn": 15169,
-    "nomes": [], "tags": [], "paises": [], "organizacoes": [],
-    "ixps": [], "siblings": [], "prefixos": [], "top_dominios": [],
-    "dominios_consultados": false,
-    "limites_por_secao": {"ixps": 20, "siblings": 20, "prefixos": 50, "top_dominios": 0, "ranking_max": 1000},
-    "filtros": {"pais_ixp": null, "tld": null},
-    "perfil_parcial": false, "erros_secoes": [], "observacoes": []
-  }],
-  "observacoes": []
-}
-```
-
-A resposta real preenche as listas quando o IYP contém registros e inclui fontes no nível dos itens. `perfil_parcial: true` indica falha em pelo menos uma seção opcional (por exemplo, timeout dos domínios). **Uma lista vazia não prova ausência real de IXPs, irmãos ou domínios.** O limite de ASNs encontrados é 3 por chamada, e as listas internas também são limitadas.
-
-### Endpoints auxiliares
-
-- `GET /health`, `GET /health/ready`: liveness e conexão com o Neo4j.
-- `GET /ases/busca?nome=Google`, `GET /ases/{asn}`: nomes, atributos básicos e tags.
-- `GET /ases/{asn}/perfil`, `GET /perfil?nome=Google`: perfil por ASN e consulta de compatibilidade da v0.3.
-- `GET /ases/{asn}/ixps`, `/siblings`, `/top-dominios`, `/relacoes`: inspeção por seção.
-- `GET /prefixos?cidr=...`, `/prefixos/top-dominios?cidr=...`, `/paises/{codigo}/ases`: consultas específicas.
-
-## Executar em Linux com Docker Compose
-
-**Primeira instalação:** requer Docker, Compose, Python 3 e curl, além de espaço para o dump e a base expandida. Confira a documentação do IYP para os requisitos atuais. Na pasta do projeto:
+Requisitos: Linux, Docker Compose, Python 3 no host, acesso HTTPS ao arquivo oficial e espaço para o dump e a base expandida.
 
 ```bash
 ./scripts/iniciar.sh
-# Na primeira execução, o script descobre, baixa e restaura o dump: operação grande.
+docker compose logs -f iyp
 ```
 
-**Se o banco já foi restaurado:** use apenas:
+O script configura `IYP_STORAGE_DIR`, que é o **pai** de `data/`. Se o `.env` antigo contém `IYP_DATA_DIR=/caminho/iyp-dados/data`, a configuração será migrada para `IYP_STORAGE_DIR=/caminho/iyp-dados`, preservando os dados no mesmo lugar. Caminhos conflitantes são rejeitados. Não execute outra instância do Neo4j usando essa mesma base ao mesmo tempo.
+
+Para este checkout, a configuração antiga aponta para `/home/iucamendonca/Documents/SmartIX/iyp-dados/data`. O script só altera o `.env` depois de confirmar acesso ao Docker. A revisão não moveu nem substituiu essa base.
+
+O IYP inicia a base existente e então verifica o arquivo oficial. Na primeira instalação sem base, baixa e restaura o dump antes de ficar saudável. Isso pode demorar bastante. A API inicia junto e seu `/health/ready` retorna 503 enquanto a carga do IYP não estiver pronta; o Swagger fica disponível para acompanhar a integração.
 
 ```bash
-docker compose up -d --build --no-deps api
-curl -i http://127.0.0.1:8000/health/ready
+curl -fsS http://127.0.0.1:8000/health/ready
 ```
 
-O `docker compose` publica portas só em `127.0.0.1` por padrão, isto é, **não publica o banco diretamente na Internet**. Para um servidor da universidade, configure firewall, controles de acesso, TLS/reverse proxy e restrições antes de expor a API. O Neo4j local está sem autenticação; nunca exponha Bolt/Browser publicamente neste modo.
+Swagger: http://127.0.0.1:8000/docs. Neo4j Browser: http://127.0.0.1:7474. As portas ficam em `127.0.0.1`; o banco está sem autenticação, adequado a esse acesso local.
 
-### Diagnóstico do banco **real**
+## Consultas
 
 ```bash
-./scripts/diagnostico_neo4j.sh   # tipologia e exemplos das relações, com LIMIT
-./scripts/testar_api.sh          # valida leitura real da API e perfis sem domínios
+# Perfil: nomes, tags, países, organizações, IXPs, siblings, prefixos e domínios
+curl -fsS 'http://127.0.0.1:8000/consulta?asn=15169&ranking_max=1000'
+
+# Nome ambíguo: um perfil para cada ASN, com indicação de mais resultados
+curl -fsS 'http://127.0.0.1:8000/consulta?nome=Google&limite_ases=3'
+
+# Perfil filtrado por prefixo: os domínios também respeitam o prefixo
+curl -fsS 'http://127.0.0.1:8000/consulta?prefixo=8.8.8.0%2F24'
+
+# Seções específicas
+curl -fsS 'http://127.0.0.1:8000/ases/15169/siblings'
+curl -fsS 'http://127.0.0.1:8000/ases/15169/top-dominios?ranking_max=1000'
+curl -fsS 'http://127.0.0.1:8000/prefixos/top-dominios?cidr=8.8.8.0%2F24&ranking_max=1000'
+curl -fsS 'http://127.0.0.1:8000/paises/US/top-dominios?ranking_max=1000'
+curl -fsS 'http://127.0.0.1:8000/ases/15169/top-dominios-ixps?ranking_max=1000'
 ```
 
-Teste dos domínios separado (pode ser custoso):
+`8.8.8.0/24` é um prefixo conhecido de resolvedores: **não é garantia de que hospede sites ranqueados**. Para demonstrar um resultado positivo por prefixo, use um prefixo retornado no resultado por ASN. O script de validação faz essa escolha automaticamente.
+
+`/consulta` exige exatamente um seletor: `asn`, `nome`, `prefixo`, `pais` ou `tag`. `pais_ixp` e `tld` são filtros independentes. Até três ASNs por resposta; o campo `mais_ases_correspondentes` informa quando há outros. A busca por nome é parcial, ordenada numericamente por ASN, e não por relevância.
+
+**País:** `/paises/{codigo}/top-dominios` filtra pelo vínculo `COUNTRY` do AS que origina o prefixo. Consulta todos os ASNs correspondentes antes de limitar os domínios. Não mede popularidade entre usuários do país nem prova geolocalização do servidor. `/consulta?pais=BR` continua sendo uma seleção limitada de perfis, com outra finalidade.
+
+**Ranking:** o padrão é `Tranco top 1M`; os endpoints específicos aceitam `ranking` com o nome exato de outro ranking. As posições de rankings diferentes não são misturadas. Todos os endpoints de top domains usam `ranking_max=1000` por padrão; faixas maiores devem ser solicitadas explicitamente. `ranking_max` é a faixa pesquisada no ranking, e `limite` é o número máximo de domínios retornados. Uma lista vazia em top 1000 não prova inexistência fora dessa faixa.
+
+**DNS e BGP:** domínio do ranking → hostname de mesmo nome → resolução DNS OpenINTEL → IP → BGPPrefix → AS de origem. `PART_OF` de hostname e resolução DNS devem ter a mesma fonte. As rotas padrão `0.0.0.0/0` e `::/0` são excluídas: um vínculo por default route não prova origem específica para hospedar o domínio. Não há filtro fixo exigindo que a origem BGP venha somente de `bgpkit.pfx2asn`; a fonte efetiva é retornada. O IYP já materializa resoluções transitivas de CNAME em seus crawlers. Não se infere hospedagem exclusiva ou propriedade do domínio.
+
+**IXPs:** `/ases/{asn}/top-dominios-ixps` devolve domínios originados naquele AS e os IXPs dos quais esse mesmo AS é membro, com fontes. Isso atende à associação domínio–AS–IXP; não é evidência de que o tráfego do domínio passe por determinado IXP ou de peering bilateral.
+
+**Falhas:** `perfil_parcial=true` e `erros_secoes` distinguem timeout/indisponibilidade de uma lista vazia com consulta concluída. O header `X-Process-Time-Ms` mede o processamento HTTP; `tempos_secoes_ms` detalha as seções opcionais do perfil.
+
+## Top domains: estratégia e medição
+
+A consulta começa pelos domínios do ranking dentro de `ranking_max` e expande DNS/BGP por domínio em uma subconsulta. Evita partir de todos os IPs de um AS grande. A consulta foi validada na base real; os tempos estão no relatório de validação. Não foi feito um experimento controlado de comparação com o plano anterior.
+
+Índices opcionais para auxiliar o planejamento (operação administrativa, fora da API de leitura):
 
 ```bash
-curl --max-time 90 -sS 'http://127.0.0.1:8000/consulta?asn=15169&limite_dominios=3&ranking_max=1000'
+./scripts/criar_indices.sh
 ```
 
-**Resultado real observado:** na consulta com `asn=15169&incluir_dominios=true&limite_dominios=5&ranking_max=1000`, o campo `top_dominios` veio vazio e `perfil_parcial=true`, com erro na seção `top_dominios` por limite de tempo/indisponibilidade. Isso **não** significa que o AS não tenha domínios. O timeout de 20 s do Neo4j é distinto do timeout do cliente curl. Não amplie indiscriminadamente `limite_dominios`, `ranking_max` nem o timeout; o percurso pode gerar muitos resultados intermediários. Consulte `ENTREGA-E-LIMITACOES.md` para o plano de verificação e otimização.
+Eles precisam ser reaplicados depois de substituir o snapshot, se não existirem no dump. O script espera a população dos índices por até 300 segundos.
 
-### Atualização periódica do dump
+```bash
+python3 scripts/validar_entrega.py --repeticoes 3
+```
 
-O script `scripts/atualizar.sh` consulta o arquivo oficial, prepara a restauração separada e tenta preservar o banco antigo para rollback. Ele pode exigir **espaço para duas bases** durante a atualização e causa uma janela de indisponibilidade na troca. Instalação opcional de timer no host via `scripts/instalar_timer.sh` (revise-o antes de habilitar). Não são mantidos dumps ou credenciais no Git.
+O relatório `storage/validacao-entrega.json` registra respostas, tempos, quantidades, erros, medianas e máximos. Usa um prefixo observado nos domínios do AS pesquisado. É possível informar `--asn`, `--pais`, `--prefixo`, `--base` e `--timeout`. O teste exige resultados positivos no cenário de demonstração, inclusive siblings e IXPs, e sai com erro em perfis parciais ou dados vazios obrigatórios. Isso não significa que todo ASN real deva ter siblings ou IXPs.
 
-## Testes unitários e CI
+As repetições não limpam caches do Neo4j/SO; não são um experimento controlado de cache frio. Compare a primeira chamada com as seguintes e informe a configuração. O timeout do cliente é distinto de `QUERY_TIMEOUT_SECONDS` da API (20 s por consulta por padrão). Não há prazo global único por requisição; vários perfis e seções podem somar seus tempos.
+
+## Atualização automática no IYP
+
+Configurações no `.env`:
+
+```dotenv
+IYP_AUTO_UPDATE=true
+IYP_UPDATE_INTERVAL_SECONDS=86400
+```
+
+O supervisor verifica na inicialização e a cada intervalo. Com `false`, uma base existente é servida sem atualizações automáticas; a primeira instalação ainda precisa de um dump. Solicitação manual:
+
+```bash
+./scripts/atualizar.sh
+docker compose exec -T iyp cat /iyp/update-status.json
+```
+
+Fluxo:
+
+1. Descobre a data/URL uma única vez. A data gravada corresponde ao dump preparado.
+2. Verifica espaço e baixa com retomada, mantendo o banco ativo.
+3. Restaura em `data-next/`, usando configuração separada de dados e transações.
+4. Para o processo Neo4j antes de renomear os diretórios.
+5. Preserva `data-previous/`, inicia a base nova e verifica conexão, nós AS e uma cadeia ranking/DNS/BGP de exemplo.
+6. Só então grava `active.json`. Falhas de ativação provocam rollback. Um journal persistente permite recuperar troca interrompida no próximo início.
+
+O diretório **pai** é montado no contêiner, por isso renomear `data/` altera de fato o caminho reaberto pelo Neo4j. Há lock exclusivo para impedir dois supervisores no mesmo armazenamento.
+
+São necessários espaço e memória para duas bases durante a preparação. O supervisor lê um trecho pequeno do arquivo remoto e usa `neo4j-admin --info` para descobrir o tamanho descompactado. Reserva esse tamanho acrescido de 10% + 1 GiB, além do download restante com margem de 5% + 256 MiB. Os bytes já baixados para a mesma URL são descontados. Depois do download completo, o tamanho descompactado e o espaço livre são verificados novamente antes de carregar a base. Um backup de rollback é mantido; o anterior é descartado na próxima preparação. O dump anterior é substituído pelo mais recente. A troca causa indisponibilidade breve; download/restauração ocorrem com a base anterior disponível. Durante a troca a API pode retornar 503 ou perfil parcial.
+
+O loader interno usa a mesma versão do servidor, configurada por `NEO4J_IMAGE`. Um formato de dump incompatível causa erro e preserva a base em uso; não há atualização automática da versão do Neo4j. Não atualizar a imagem de servidor sem conferir compatibilidade dos stores e rollback.
+
+`data-next/` remanescente indica restauração incompleta: inspecione os logs e esse diretório antes de removê-lo. Bases `data-failed-*` preservadas por falhas de ativação também precisam de limpeza administrativa. O supervisor não apaga esses diagnósticos automaticamente.
+
+Se havia timer antigo no host, desative-o para evitar verificações redundantes:
+
+```bash
+systemctl --user disable --now smartix-iyp-update.timer
+```
+
+## Testes
+
+Regressões da revisão, sem dependências extras de teste:
+
+```bash
+PYTHONPATH=api python3 -m unittest discover -s api/tests -p test_delivery.py -v
+```
+
+Suíte completa (inclui os testes anteriores com driver simulado):
 
 ```bash
 python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r api/requirements-dev.txt
-cd api && PYTHONPATH=. python -m pytest -q
+.venv/bin/pip install -r api/requirements-dev.txt
+(cd api && PYTHONPATH=. ../.venv/bin/python -m pytest -q)
 ```
 
-O workflow `.github/workflows/tests.yml` executa esses testes em push/pull request. Os testes **simulam** o driver e **não substituem** testes com Neo4j real. `docker compose config` deve ser validado no computador com Docker instalado.
+Integração com Neo4j real em grafo sintético isolado:
 
-## Limitações e definições
-
-- **País do AS**: relacionamento `COUNTRY` direto; país de registro e geolocalização podem diferir conforme a fonte.
-- **País do IXP**: país do ponto de troca, não do AS pesquisado.
-- **Domínio .br**: sufixo DNS, não geolocalização, origem empresarial ou popularidade no Brasil.
-- **Top domains**: associação derivada de ranking, DNS, IP e origem BGP em um snapshot; não implica hospedagem física exclusiva nem propriedade do domínio pelo AS. A consulta é potencialmente custosa.
-- **Siblings**: resultado de `SIBLING_OF` conforme a fonte; organização comum não é inferida pelo texto do nome.
-- **Fontes**: relações trazem `reference_name` quando fornecido pelo IYP; a procedência das informações influencia a interpretação.
-- **Atualidade**: os dados refletem a data do dump, não o estado em tempo real.
-- **Proteção de recursos**: até três ASNs por requisição, limites por seção, timeout configurável. Falhas nos dados básicos podem provocar 503 geral, enquanto falhas em seções opcionais preservam o perfil parcial.
-
-**Fontes oficiais:** [documentação de nós](https://github.com/InternetHealthReport/internet-yellow-pages/blob/main/documentation/node-types.md), [relacionamentos](https://github.com/InternetHealthReport/internet-yellow-pages/blob/main/documentation/relationship-types.md), [galeria Cypher](https://github.com/InternetHealthReport/internet-yellow-pages/blob/main/documentation/gallery.md) e [repositório IYP](https://github.com/InternetHealthReport/internet-yellow-pages).
-
-## Organização do repositório
-
-```text
-api/app/main.py               # endpoints e orquestração
-api/app/db.py                 # driver Neo4j de leitura
-api/tests/                   # testes unitários sem banco
-api/Dockerfile               # container API
-compose.yaml                 # API, IYP e loader temporário via profile
-scripts/                     # download, restauração, diagnóstico, atualização
-.github/workflows/tests.yml # CI
+```bash
+./scripts/testar_integracao.sh
 ```
 
-Este repositório contém **código e scripts**, não o banco de dados ou dumps do IYP. A infraestrutura e os dados do IYP original são de terceiros e devem ser atribuídos às suas respectivas fontes.
+Esse teste usa portas 17474/18000 e um volume de teste próprio, removido ao final. Não monta a base de pesquisa. Verifica a execução real do Cypher, ordenação por país, filtros, siblings, IXPs e perfis por nome. Não substitui o benchmark na base grande. O ensaio separado de importação/rollback está em `python3 scripts/testar_atualizacao.py`; usa contêineres e diretórios isolados, sem montar a base de pesquisa. Usa a mesma verificação real de espaço do supervisor, baseada no cabeçalho dos dumps pequenos, e não exige espaço para uma cópia da base grande. O workflow de CI foi ampliado para construir o IYP e executar a integração.
 
-## Publicação no GitHub
+## Arquivos e fontes
 
-Criar repositório **vazio** chamado `smartix-iyp-api`, separado de `iyp-neo4j-topology`. Os dados do Neo4j e os dumps não vão ao Git. Antes de `git add`, confira com `git status --short` e `git check-ignore storage/data/arquivo-exemplo` a proteção oferecida pelo `.gitignore`. Não execute `docker compose down -v` para publicar o projeto.
+- `api/app/domains.py`: consulta compartilhada de top domains.
+- `api/app/main.py`: endpoints e composição dos perfis.
+- `iyp/supervisor.py`: ciclo de vida do Neo4j e atualização.
+- `scripts/latest_dump.py`: descoberta/download do arquivo oficial.
+- `scripts/validar_entrega.py`: evidência de latência e resultados reais.
+- `ENTREGA-E-LIMITACOES.md`: critérios e pendências da entrega.
+
+Dados, dumps, `.env` e relatórios em `storage/` não vão ao Git.
+
+Fontes: [IYP](https://github.com/InternetHealthReport/internet-yellow-pages), [ontologia](https://github.com/InternetHealthReport/internet-yellow-pages/blob/main/documentation/relationship-types.md), [arquivo de dumps](https://archive.ihr.live/ihr/iyp/), [restauração Neo4j](https://neo4j.com/docs/operations-manual/current/backup-restore/restore-dump/).
